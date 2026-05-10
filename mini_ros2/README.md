@@ -55,9 +55,80 @@ colcon build --packages-select mini_ros2 --symlink-install
 source install/setup.bash
 ```
 
-The local development environment used during this port did not have
-`/opt/ros/humble/setup.bash`, so only Python syntax checks were run there.
-The package still needs to be built and tested on a machine with ROS 2 Humble installed.
+The package has also been built and smoke-tested in the Docker image described
+below.
+
+## Docker
+
+Build the Docker image from the `Spot_MiniMini` repository root, not from the
+`mini_ros2` directory. The Python nodes import sibling directories such as
+`spotmicro`, `spot_bullet`, and `spot_real`, so the repository root must be the
+Docker build context.
+
+```bash
+cd /home/dy/spot_mini_mini_ws/Spot_MiniMini
+docker build -f mini_ros2/Dockerfile -t mini_ros2:humble .
+```
+
+Allow Docker containers to open GUI windows on the host X server:
+
+```bash
+xhost +local:docker
+```
+
+Run the PyBullet movement launch:
+
+```bash
+docker run --rm -it --net=host \
+  --name mini_ros2_run \
+  -e DISPLAY=$DISPLAY \
+  -v /tmp/.X11-unix:/tmp/.X11-unix \
+  mini_ros2:humble \
+  ros2 launch mini_ros2 spot_move.launch.py
+
+docker run -it \
+  --gpus all \
+  --env DISPLAY=$DISPLAY \
+  --env QT_X11_NO_MITSHM=1 \
+  --env NVIDIA_DRIVER_CAPABILITIES=all \
+  --volume /tmp/.X11-unix:/tmp/.X11-unix:rw \
+  --privileged \
+  mini_ros2:humble
+```
+
+In another terminal, inspect ROS 2 topics from the running container:
+
+```bash
+docker exec -it mini_ros2_run bash -lc \
+  "source /opt/ros/humble/setup.bash && source /workspace/ros2_ws/install/setup.bash && ros2 topic list"
+```
+
+Echo a topic:
+
+```bash
+docker exec -it mini_ros2_run bash -lc \
+  "source /opt/ros/humble/setup.bash && source /workspace/ros2_ws/install/setup.bash && ros2 topic echo /mini_cmd"
+```
+
+Run the RViz model view:
+
+```bash
+docker run --rm -it --net=host \
+  -e DISPLAY=$DISPLAY \
+  -v /tmp/.X11-unix:/tmp/.X11-unix \
+  mini_ros2:humble \
+  ros2 launch mini_ros2 view_spot.launch.py
+```
+
+Revoke the temporary X server permission after testing:
+
+```bash
+xhost -local:docker
+```
+
+If a joystick is not connected or not mounted into the container, `/joy` may
+warn about `/dev/input/js0`. That does not prevent the rest of the launch from
+starting.
 
 ## Run
 
@@ -123,4 +194,3 @@ Recommended next steps:
    - micro-ROS
    - custom serial bridge
    - temporary `ros1_bridge`
-

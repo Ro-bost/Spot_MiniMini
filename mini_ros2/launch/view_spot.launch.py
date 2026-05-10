@@ -3,6 +3,7 @@ from pathlib import Path
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.substitutions import Command
+from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.actions import Node
 
 
@@ -10,7 +11,12 @@ def generate_launch_description():
     share_dir = Path(get_package_share_directory("mini_ros2"))
     xacro_file = share_dir / "urdf" / "spot.urdf.xacro"
     rviz_config = share_dir / "rviz" / "spot.rviz"
-    robot_description = {"robot_description": Command(["xacro ", str(xacro_file)])}
+    robot_description = {
+        "robot_description": ParameterValue(
+            Command(["xacro ", str(xacro_file)]),
+            value_type=str,
+        )
+    }
 
     return LaunchDescription([
         Node(

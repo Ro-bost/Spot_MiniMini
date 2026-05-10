@@ -1,0 +1,40 @@
+spot_real:
+  ros__parameters:
+    # MEASURE
+    shoulder_length: 0.055
+    elbow_length: 0.10652
+    wrist_length: 0.145
+    hip_x: 0.23
+    hip_y: 0.075
+
+    # ADJUSTABLE
+    foot_x: 0.23
+    foot_y: 0.185
+    height: 0.20
+    com_offset: 0.0
+
+    # Time Step
+    dt: 0.001
+    Tswing: 0.2
+    SwingPeriod_LIMITS: [0.1, 0.3]
+    BaseStepVelocity: 0.001
+    BaseClearanceHeight: 0.035
+    ClearanceHeight_LIMITS: [0.0, 0.04]
+    BasePenetrationDepth: 0.003
+    PenetrationDepth_LIMITS: [0.0, 0.02]
+
+    # AGENT PARAMS
+    CD_SCALE: 0.05
+    SLV_SCALE: 0.05
+    RESIDUALS_SCALE: 0.015
+    Z_SCALE: 0.035
+    alpha: 0.7
+    actions_to_filter: 14
+
+    # JOYSTICK / GAIT SCALING
+    STEPLENGTH_SCALE: 0.05
+    Z_SCALE_CTRL: 0.15
+    RPY_SCALE: 0.785
+    SV_SCALE: 0.05
+    CHPD_SCALE: 0.0005
+    YAW_SCALE: 1.25

@@ -36,6 +36,7 @@ RUN python3 -m pip install --no-cache-dir --upgrade pip setuptools wheel \
     "numpy<2" \
     scipy \
     gym==0.26.2 \
+    python-can \
     pybullet \
     pyserial \
     adafruit-blinka \

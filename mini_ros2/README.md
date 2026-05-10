@@ -162,19 +162,116 @@ Gazebo model spawn:
 ros2 launch mini_ros2 spot_gazebo.launch.py
 ```
 
+## CAN Protocol
+
+`mini_ros2` uses SocketCAN for the real robot hardware path.
+
+- `can_bridge` subscribes to ROS 2 joint command topics and sends CAN frames.
+- `sensor_interface` receives CAN sensor frames and publishes ROS 2 sensor topics.
+- All CAN frames use standard 11-bit arbitration IDs, not extended IDs.
+- Multi-byte numeric fields are little-endian.
+- Default CAN interface is `vcan0`; override it with the `can_interface` parameter for real hardware, for example `can0`.
+
+### ROS 2 Topics
+
+| Direction | Node | ROS 2 topic | Message | CAN IDs |
+| --- | --- | --- | --- | --- |
+| ROS 2 -> CAN | `can_bridge` | `/spot/joints` | `mini_ros2/msg/JointAngles` | `0x100`-`0x104` |
+| ROS 2 -> CAN | `can_bridge` | `/spot/pulse` | `mini_ros2/msg/JointPulse` | `0x110` |
+| CAN -> ROS 2 | `sensor_interface` | `/spot/imu` | `mini_ros2/msg/IMUdata` | `0x120`-`0x123` |
+| CAN -> ROS 2 | `sensor_interface` | `/spot/contact` | `mini_ros2/msg/ContactData` | `0x124` |
+| CAN -> ROS 2 | `sensor_interface` | `/spot/teensydebug` | `std_msgs/msg/String` | debug echo for every received frame |
+
+### Joint Angle Command Frames
+
+`/spot/joints` is split into four 8-byte CAN frames, one frame per leg. Joint angles are sent in degrees and scaled by `angle_scale` before packing. The default `angle_scale` is `100.0`, so `12.34 deg` becomes `1234`.
+
+| CAN ID | Leg | Payload format | Byte layout |
+| --- | --- | --- | --- |
+| `0x100` | FL | `<hhhBB` | `int16 fls`, `int16 fle`, `int16 flw`, `uint8 seq`, `uint8 leg_index=0` |
+| `0x101` | FR | `<hhhBB` | `int16 frs`, `int16 fre`, `int16 frw`, `uint8 seq`, `uint8 leg_index=1` |
+| `0x102` | BL | `<hhhBB` | `int16 bls`, `int16 ble`, `int16 blw`, `uint8 seq`, `uint8 leg_index=2` |
+| `0x103` | BR | `<hhhBB` | `int16 brs`, `int16 bre`, `int16 brw`, `uint8 seq`, `uint8 leg_index=3` |
+
+After the four leg frames, `can_bridge` sends a metadata frame:
+
+| CAN ID | Payload format | Byte layout |
+| --- | --- | --- |
+| `0x104` | `<BBBxxxxx` | `uint8 step_or_view`, `uint8 seq`, `uint8 checksum`, `5 bytes reserved=0` |
+
+`seq` increments by one for each `/spot/joints` message and wraps at `0xFF`.
+`checksum` is the low 8 bits of the sum of all four leg payloads plus `step_or_view` and `seq`.
+
+### Servo Pulse Calibration Frame
+
+`/spot/pulse` is used by `servo_calibration` for direct servo PWM calibration.
+
+| CAN ID | Payload format | Byte layout |
+| --- | --- | --- |
+| `0x110` | `<biBBB` | `int8 servo_num`, `int32 servo_pulse`, `uint8 seq`, `uint8 checksum`, `uint8 reserved=0` |
+
+`seq` increments by one for each `/spot/pulse` message and wraps at `0xFF`.
+`checksum` is the low 8 bits of the sum of `servo_num`, `servo_pulse`, and `seq` bytes before the checksum byte is appended.
+
+### IMU Sensor Frames
+
+The IMU sender must publish four 8-byte frames. Each frame packs two `float32` values with payload format `<ff`.
+`sensor_interface` publishes `/spot/imu` only after all four IMU frame parts have been received.
+
+| CAN ID | Payload format | Byte layout | ROS fields |
+| --- | --- | --- | --- |
+| `0x120` | `<ff` | `float32 roll`, `float32 pitch` | `roll`, `pitch` |
+| `0x121` | `<ff` | `float32 acc_x`, `float32 acc_y` | `acc_x`, `acc_y` |
+| `0x122` | `<ff` | `float32 acc_z`, `float32 gyro_x` | `acc_z`, `gyro_x` |
+| `0x123` | `<ff` | `float32 gyro_y`, `float32 gyro_z` | `gyro_y`, `gyro_z` |
+
+### Contact Sensor Frame
+
+Contact state is packed into bit flags in the first payload byte.
+
+| CAN ID | Payload | Bit mapping |
+| --- | --- | --- |
+| `0x124` | `uint8 flags` | bit0=`fl`, bit1=`fr`, bit2=`bl`, bit3=`br` |
+
+Payload bytes after `flags` are ignored by the current receiver.
+
+### Running CAN Nodes
+
+For virtual CAN testing:
+
+```bash
+sudo modprobe vcan
+sudo ip link add dev vcan0 type vcan
+sudo ip link set up vcan0
+```
+
+Run the sensor receiver:
+
+```bash
+ros2 run mini_ros2 sensor_interface --ros-args -p can_interface:=vcan0
+```
+
+Run the joint command bridge:
+
+```bash
+ros2 run mini_ros2 can_bridge --ros-args -p can_interface:=vcan0
+```
+
+For real hardware, bring up the CAN device first and pass `can0`:
+
+```bash
+sudo ip link set can0 up type can bitrate 1000000
+ros2 run mini_ros2 sensor_interface --ros-args -p can_interface:=can0
+ros2 run mini_ros2 can_bridge --ros-args -p can_interface:=can0
+```
+
+`spot_real.launch.py` currently starts `sensor_interface` but does not start `can_bridge`, so run `can_bridge` in a separate terminal when joint commands must be transmitted over CAN.
+
 ## Known Limitations
 
-The Teensy firmware under `spot_real/Control/Teensy/SpotMiniMini` is still ROS 1
-`rosserial` based. ROS 2 Humble cannot use that path directly.
-
-To fully drive the real robot from ROS 2, one of these must be done:
-
-- Port the Teensy firmware to micro-ROS.
-- Write a ROS 2 serial bridge node that sends a simple serial protocol to Teensy.
-- Temporarily keep the ROS 1 `rosserial` node and connect ROS 1 and ROS 2 with `ros1_bridge`.
-
-The current `sensor_interface` uses the existing Python serial helper for sensor reads, but
-actuator command delivery still depends on the old Teensy `rosserial` firmware behavior.
+- The CAN bridge assumes a CAN firmware counterpart that follows the frame layout above.
+- `spot_real.launch.py` starts `sensor_interface`, but `can_bridge` must still be launched separately.
+- Python CAN support must be installed in the runtime environment (`python-can`).
 
 ## Notes For Future Work
 
@@ -190,7 +287,4 @@ Recommended next steps:
    - `/mini_cmd`
    - `/spot/joints`
 4. Test `spot_move.launch.py` without hardware first.
-5. Decide the real robot hardware communication strategy:
-   - micro-ROS
-   - custom serial bridge
-   - temporary `ros1_bridge`
+5. Add `can_bridge` to `spot_real.launch.py` once the hardware CAN firmware is verified.

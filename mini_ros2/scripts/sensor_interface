@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 
-import sys
-from pathlib import Path
-from distutils.util import strtobool
+import struct
 
+import can
 import rclpy
 from rclpy.node import Node
 from std_msgs.msg import String
@@ -11,97 +10,169 @@ from std_msgs.msg import String
 from mini_ros2.msg import ContactData, IMUdata
 
 
-def add_repo_to_path():
-    script_path = Path(__file__).resolve()
-    for parent in script_path.parents:
-        candidate = parent / "spot_real"
-        if candidate.exists():
-            sys.path.insert(0, str(parent))
-            return
-    sys.path.insert(0, str(script_path.parents[3]))
-
-
-add_repo_to_path()
-
-from spot_real.Control.RPi.lib.Teensy_Interface import TeensyInterface  # noqa: E402
-from spot_real.Control.RPi.lib.imu import IMU  # noqa: E402
-
-
-class SensorInterface(Node):
+class CanSensorInterface(Node):
     def __init__(self):
         super().__init__("sensor_interface")
-        self.ti = TeensyInterface()
+
+        self.declare_parameter("can_interface", "vcan0")
+
+        self.declare_parameter("imu_base_id", 0x120)
+        self.declare_parameter("contact_id", 0x124)
+
+        self.can_interface = self.get_parameter("can_interface").value
+        self.imu_base_id = int(self.get_parameter("imu_base_id").value)
+        self.contact_id = int(self.get_parameter("contact_id").value)
+
+        self.bus = can.Bus(
+            interface="socketcan",
+            channel=self.can_interface,
+        )
+
         self.imu_pub = self.create_publisher(IMUdata, "spot/imu", 1)
         self.cnt_pub = self.create_publisher(ContactData, "spot/contact", 1)
         self.str_pub = self.create_publisher(String, "spot/teensydebug", 1)
-        self.get_logger().info("PUT SPOT ON THE GROUND, CALIBRATING IMU")
-        self.imu = IMU()
-        self.timer = self.create_timer(0.001, self.read_sensors)
 
-    def read_sensors(self):
-        data = self.ti.read_buffer()
-        self.get_logger().debug(str(data))
+        self.imu_values = {
+            "roll": 0.0,
+            "pitch": 0.0,
+            "acc_x": 0.0,
+            "acc_y": 0.0,
+            "acc_z": 0.0,
+            "gyro_x": 0.0,
+            "gyro_y": 0.0,
+            "gyro_z": 0.0,
+        }
 
-        imu_dat = IMUdata()
-        imu_read = False
-        cnt_dat = ContactData()
-        cnt_read = False
+        self.received_imu_parts = set()
+
+        # 1ms마다 CAN RX buffer를 비움
+        self.timer = self.create_timer(0.001, self.read_can_frames)
+
+        self.get_logger().info(
+            f"CAN sensor interface ready on {self.can_interface}: "
+            f"IMU IDs 0x{self.imu_base_id:03X}-0x{self.imu_base_id + 3:03X}, "
+            f"contact ID 0x{self.contact_id:03X}"
+        )
+
+    def read_can_frames(self):
+        while True:
+            msg = self.bus.recv(timeout=0.0)
+
+            if msg is None:
+                break
+
+            can_id = msg.arbitration_id
+            data = bytes(msg.data)
+
+            debug_msg = String()
+            debug_msg.data = (
+                f"CAN RX id=0x{can_id:03X}, "
+                f"dlc={msg.dlc}, "
+                f"data={data.hex(' ')}"
+            )
+            self.str_pub.publish(debug_msg)
+
+            if self.imu_base_id <= can_id <= self.imu_base_id + 3:
+                self.handle_imu_frame(can_id, data)
+
+            elif can_id == self.contact_id:
+                self.handle_contact_frame(data)
+
+    def handle_imu_frame(self, can_id, data):
+        if len(data) != 8:
+            self.get_logger().warn(
+                f"Bad IMU frame length from 0x{can_id:03X}: {len(data)}"
+            )
+            return
 
         try:
-            msg = data.decode().split(",")
-            msg[-1] = msg[-1].rstrip("\r\n")
-        except Exception:
-            msg = [""]
+            value0, value1 = struct.unpack("<ff", data)
+        except struct.error:
+            self.get_logger().warn(
+                f"Failed to unpack IMU frame from 0x{can_id:03X}"
+            )
+            return
 
-        if msg[0] == "IMUDATA":
-            try:
-                imu_msg = [float(x) for x in msg[1:]]
-                imu_dat.roll = imu_msg[0]
-                imu_dat.pitch = imu_msg[1]
-                imu_dat.acc_x = imu_msg[2]
-                imu_dat.acc_y = imu_msg[3]
-                imu_dat.acc_z = imu_msg[4]
-                imu_dat.gyro_x = imu_msg[5]
-                imu_dat.gyro_y = imu_msg[6]
-                imu_dat.gyro_z = imu_msg[7]
-                imu_read = True
-            except Exception:
-                self.get_logger().debug("bad imu read")
-        elif msg[0] == "CONTACT":
-            try:
-                cnt_msg = [strtobool(x) for x in msg[1:]]
-                cnt_dat.fl = bool(cnt_msg[0])
-                cnt_dat.fr = bool(cnt_msg[1])
-                cnt_dat.bl = bool(cnt_msg[2])
-                cnt_dat.br = bool(cnt_msg[3])
-                cnt_read = True
-            except Exception:
-                self.get_logger().debug("bad contact read")
+        offset = can_id - self.imu_base_id
 
-        self.imu.filter_rpy()
-        imu_dat.roll = self.imu.true_roll
-        imu_dat.pitch = self.imu.true_pitch
-        imu_dat.acc_x = self.imu.imu_data[3]
-        imu_dat.acc_y = self.imu.imu_data[4]
-        imu_dat.acc_z = self.imu.imu_data[5]
-        imu_dat.gyro_x = self.imu.imu_data[0]
-        imu_dat.gyro_y = self.imu.imu_data[1]
-        imu_dat.gyro_z = self.imu.imu_data[2]
-        imu_read = True
+        if offset == 0:
+            self.imu_values["roll"] = value0
+            self.imu_values["pitch"] = value1
 
-        if imu_read:
-            self.imu_pub.publish(imu_dat)
-        if cnt_read:
-            self.cnt_pub.publish(cnt_dat)
+        elif offset == 1:
+            self.imu_values["acc_x"] = value0
+            self.imu_values["acc_y"] = value1
 
-        string_msg = String()
-        string_msg.data = data.decode(errors="replace") if isinstance(data, bytes) else str(data)
-        self.str_pub.publish(string_msg)
+        elif offset == 2:
+            self.imu_values["acc_z"] = value0
+            self.imu_values["gyro_x"] = value1
+
+        elif offset == 3:
+            self.imu_values["gyro_y"] = value0
+            self.imu_values["gyro_z"] = value1
+
+        self.received_imu_parts.add(offset)
+
+        # 0x120~0x123 네 개를 모두 받으면 /spot/imu publish
+        if self.received_imu_parts == {0, 1, 2, 3}:
+            self.publish_imu()
+            self.received_imu_parts.clear()
+
+    def publish_imu(self):
+        imu_msg = IMUdata()
+
+        imu_msg.roll = float(self.imu_values["roll"])
+        imu_msg.pitch = float(self.imu_values["pitch"])
+
+        imu_msg.acc_x = float(self.imu_values["acc_x"])
+        imu_msg.acc_y = float(self.imu_values["acc_y"])
+        imu_msg.acc_z = float(self.imu_values["acc_z"])
+
+        imu_msg.gyro_x = float(self.imu_values["gyro_x"])
+        imu_msg.gyro_y = float(self.imu_values["gyro_y"])
+        imu_msg.gyro_z = float(self.imu_values["gyro_z"])
+
+        self.imu_pub.publish(imu_msg)
+
+        self.get_logger().debug(
+            f"Published /spot/imu: "
+            f"roll={imu_msg.roll:.3f}, pitch={imu_msg.pitch:.3f}, "
+            f"acc=({imu_msg.acc_x:.3f}, {imu_msg.acc_y:.3f}, {imu_msg.acc_z:.3f}), "
+            f"gyro=({imu_msg.gyro_x:.3f}, {imu_msg.gyro_y:.3f}, {imu_msg.gyro_z:.3f})"
+        )
+
+    def handle_contact_frame(self, data):
+        if len(data) < 1:
+            self.get_logger().warn("Bad contact frame length")
+            return
+
+        flags = data[0]
+
+        cnt_msg = ContactData()
+
+        cnt_msg.fl = bool(flags & 0x01)
+        cnt_msg.fr = bool(flags & 0x02)
+        cnt_msg.bl = bool(flags & 0x04)
+        cnt_msg.br = bool(flags & 0x08)
+
+        self.cnt_pub.publish(cnt_msg)
+
+        self.get_logger().debug(
+            f"Published /spot/contact: "
+            f"FL={cnt_msg.fl}, FR={cnt_msg.fr}, "
+            f"BL={cnt_msg.bl}, BR={cnt_msg.br}"
+        )
+
+    def destroy_node(self):
+        if hasattr(self, "bus"):
+            self.bus.shutdown()
+        super().destroy_node()
 
 
 def main():
     rclpy.init()
-    node = SensorInterface()
+    node = CanSensorInterface()
+
     try:
         rclpy.spin(node)
     finally:

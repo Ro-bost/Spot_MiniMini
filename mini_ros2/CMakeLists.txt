@@ -82,6 +82,7 @@ install(PROGRAMS
   scripts/spot_real_interface
   scripts/servo_calibration
   scripts/sensor_interface
+  scripts/can_bridge
   DESTINATION lib/${PROJECT_NAME}
 )
 

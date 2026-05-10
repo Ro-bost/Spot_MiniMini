@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+
+import sys
+from pathlib import Path
+from distutils.util import strtobool
+
+import rclpy
+from rclpy.node import Node
+from std_msgs.msg import String
+
+from mini_ros2.msg import ContactData, IMUdata
+
+
+def add_repo_to_path():
+    script_path = Path(__file__).resolve()
+    for parent in script_path.parents:
+        candidate = parent / "spot_real"
+        if candidate.exists():
+            sys.path.insert(0, str(parent))
+            return
+    sys.path.insert(0, str(script_path.parents[3]))
+
+
+add_repo_to_path()
+
+from spot_real.Control.RPi.lib.Teensy_Interface import TeensyInterface  # noqa: E402
+from spot_real.Control.RPi.lib.imu import IMU  # noqa: E402
+
+
+class SensorInterface(Node):
+    def __init__(self):
+        super().__init__("sensor_interface")
+        self.ti = TeensyInterface()
+        self.imu_pub = self.create_publisher(IMUdata, "spot/imu", 1)
+        self.cnt_pub = self.create_publisher(ContactData, "spot/contact", 1)
+        self.str_pub = self.create_publisher(String, "spot/teensydebug", 1)
+        self.get_logger().info("PUT SPOT ON THE GROUND, CALIBRATING IMU")
+        self.imu = IMU()
+        self.timer = self.create_timer(0.001, self.read_sensors)
+
+    def read_sensors(self):
+        data = self.ti.read_buffer()
+        self.get_logger().debug(str(data))
+
+        imu_dat = IMUdata()
+        imu_read = False
+        cnt_dat = ContactData()
+        cnt_read = False
+
+        try:
+            msg = data.decode().split(",")
+            msg[-1] = msg[-1].rstrip("\r\n")
+        except Exception:
+            msg = [""]
+
+        if msg[0] == "IMUDATA":
+            try:
+                imu_msg = [float(x) for x in msg[1:]]
+                imu_dat.roll = imu_msg[0]
+                imu_dat.pitch = imu_msg[1]
+                imu_dat.acc_x = imu_msg[2]
+                imu_dat.acc_y = imu_msg[3]
+                imu_dat.acc_z = imu_msg[4]
+                imu_dat.gyro_x = imu_msg[5]
+                imu_dat.gyro_y = imu_msg[6]
+                imu_dat.gyro_z = imu_msg[7]
+                imu_read = True
+            except Exception:
+                self.get_logger().debug("bad imu read")
+        elif msg[0] == "CONTACT":
+            try:
+                cnt_msg = [strtobool(x) for x in msg[1:]]
+                cnt_dat.fl = bool(cnt_msg[0])
+                cnt_dat.fr = bool(cnt_msg[1])
+                cnt_dat.bl = bool(cnt_msg[2])
+                cnt_dat.br = bool(cnt_msg[3])
+                cnt_read = True
+            except Exception:
+                self.get_logger().debug("bad contact read")
+
+        self.imu.filter_rpy()
+        imu_dat.roll = self.imu.true_roll
+        imu_dat.pitch = self.imu.true_pitch
+        imu_dat.acc_x = self.imu.imu_data[3]
+        imu_dat.acc_y = self.imu.imu_data[4]
+        imu_dat.acc_z = self.imu.imu_data[5]
+        imu_dat.gyro_x = self.imu.imu_data[0]
+        imu_dat.gyro_y = self.imu.imu_data[1]
+        imu_dat.gyro_z = self.imu.imu_data[2]
+        imu_read = True
+
+        if imu_read:
+            self.imu_pub.publish(imu_dat)
+        if cnt_read:
+            self.cnt_pub.publish(cnt_dat)
+
+        string_msg = String()
+        string_msg.data = data.decode(errors="replace") if isinstance(data, bytes) else str(data)
+        self.str_pub.publish(string_msg)
+
+
+def main():
+    rclpy.init()
+    node = SensorInterface()
+    try:
+        rclpy.spin(node)
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

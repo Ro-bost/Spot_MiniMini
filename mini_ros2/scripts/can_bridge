@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+
+import struct
+
+import can
+import rclpy
+from rclpy.node import Node
+
+from mini_ros2.msg import JointAngles, JointPulse
+
+
+INT16_MIN = -32768
+INT16_MAX = 32767
+
+
+class CanBridge(Node):
+    def __init__(self):
+        super().__init__("can_bridge")
+
+        self.declare_parameter("can_interface", "vcan0")
+        self.declare_parameter("joint_base_id", 0x100)
+        self.declare_parameter("joint_meta_id", 0x104)
+        self.declare_parameter("pulse_id", 0x110)
+        self.declare_parameter("angle_scale", 100.0)
+
+        self.can_interface = self.get_parameter("can_interface").value
+        self.joint_base_id = int(self.get_parameter("joint_base_id").value)
+        self.joint_meta_id = int(self.get_parameter("joint_meta_id").value)
+        self.pulse_id = int(self.get_parameter("pulse_id").value)
+        self.angle_scale = float(self.get_parameter("angle_scale").value)
+
+        self.bus = can.Bus(interface="socketcan", channel=self.can_interface)
+
+        self.joint_seq = 0
+        self.pulse_seq = 0
+
+        self.joint_sub = self.create_subscription(
+            JointAngles,
+            "spot/joints",
+            self.joint_angles_cb,
+            10,
+        )
+
+        self.pulse_sub = self.create_subscription(
+            JointPulse,
+            "spot/pulse",
+            self.joint_pulse_cb,
+            10,
+        )
+
+        self.get_logger().info(
+            f"CAN bridge ready on {self.can_interface}: "
+            f"joint IDs 0x{self.joint_base_id:03X}-0x{self.joint_base_id + 3:03X}, "
+            f"joint meta ID 0x{self.joint_meta_id:03X}, "
+            f"pulse ID 0x{self.pulse_id:03X}"
+        )
+
+    def next_joint_seq(self):
+        self.joint_seq = (self.joint_seq + 1) & 0xFF
+        return self.joint_seq
+
+    def next_pulse_seq(self):
+        self.pulse_seq = (self.pulse_seq + 1) & 0xFF
+        return self.pulse_seq
+
+    def checksum8(self, data_bytes):
+        """
+        간단한 8-bit checksum.
+        모든 바이트를 더한 뒤 하위 8비트만 사용한다.
+        """
+        return sum(data_bytes) & 0xFF
+
+    def scaled_int16(self, value):
+        scaled = int(round(float(value) * self.angle_scale))
+
+        if scaled < INT16_MIN:
+            self.get_logger().warn(
+                f"Joint value {value} scaled to {scaled}, clamping to int16 min"
+            )
+            return INT16_MIN
+
+        if scaled > INT16_MAX:
+            self.get_logger().warn(
+                f"Joint value {value} scaled to {scaled}, clamping to int16 max"
+            )
+            return INT16_MAX
+
+        return scaled
+
+    def send_frame(self, arbitration_id, payload):
+        if len(payload) > 8:
+            self.get_logger().error(
+                f"CAN payload too long for 0x{arbitration_id:03X}: {len(payload)} bytes"
+            )
+            return
+
+        msg = can.Message(
+            arbitration_id=arbitration_id,
+            data=payload,
+            is_extended_id=False,
+        )
+
+        try:
+            self.bus.send(msg)
+        except can.CanError as exc:
+            self.get_logger().error(
+                f"Failed to send CAN frame 0x{arbitration_id:03X}: {exc}"
+            )
+
+    def joint_angles_cb(self, msg):
+        """
+        /spot/joints 처리.
+
+        CAN frame 구조:
+
+        ID 0x100 + 0:
+            int16 fls
+            int16 fle
+            int16 flw
+            uint8 seq
+            uint8 leg_index
+
+        ID 0x100 + 1:
+            int16 frs
+            int16 fre
+            int16 frw
+            uint8 seq
+            uint8 leg_index
+
+        ID 0x100 + 2:
+            int16 bls
+            int16 ble
+            int16 blw
+            uint8 seq
+            uint8 leg_index
+
+        ID 0x100 + 3:
+            int16 brs
+            int16 bre
+            int16 brw
+            uint8 seq
+            uint8 leg_index
+
+        ID 0x104:
+            uint8 step_or_view
+            uint8 seq
+            uint8 checksum
+            uint8 reserved0
+            uint8 reserved1
+            uint8 reserved2
+            uint8 reserved3
+            uint8 reserved4
+        """
+
+        seq = self.next_joint_seq()
+
+        legs = (
+            (0, "FL", (msg.fls, msg.fle, msg.flw)),
+            (1, "FR", (msg.frs, msg.fre, msg.frw)),
+            (2, "BL", (msg.bls, msg.ble, msg.blw)),
+            (3, "BR", (msg.brs, msg.bre, msg.brw)),
+        )
+
+        all_payload_for_checksum = bytearray()
+
+        for leg_index, leg_name, angles in legs:
+            values = [self.scaled_int16(angle) for angle in angles]
+
+            # <hhhBB
+            # h: int16 little-endian
+            # B: uint8
+            # 총 2*3 + 1 + 1 = 8 bytes
+            payload = struct.pack(
+                "<hhhBB",
+                values[0],
+                values[1],
+                values[2],
+                seq,
+                leg_index,
+            )
+
+            all_payload_for_checksum.extend(payload)
+
+            arbitration_id = self.joint_base_id + leg_index
+            self.send_frame(arbitration_id, payload)
+
+            self.get_logger().debug(
+                f"{leg_name} -> 0x{arbitration_id:03X}: "
+                f"angles={values}, seq={seq}, leg_index={leg_index}"
+            )
+
+        step_or_view = 1 if bool(msg.step_or_view) else 0
+
+        # checksum에는 4개 다리 payload 전체와 step_or_view, seq를 포함한다.
+        checksum_source = bytearray(all_payload_for_checksum)
+        checksum_source.append(step_or_view)
+        checksum_source.append(seq)
+
+        checksum = self.checksum8(checksum_source)
+
+        # meta frame도 8바이트로 맞춤
+        meta_payload = struct.pack(
+            "<BBBxxxxx",
+            step_or_view,
+            seq,
+            checksum,
+        )
+
+        self.send_frame(self.joint_meta_id, meta_payload)
+
+        self.get_logger().debug(
+            f"Joint meta -> 0x{self.joint_meta_id:03X}: "
+            f"step_or_view={step_or_view}, seq={seq}, checksum=0x{checksum:02X}"
+        )
+
+    def joint_pulse_cb(self, msg):
+        """
+        /spot/pulse 처리.
+
+        CAN frame 구조:
+
+        ID 0x110:
+            int8 servo_num
+            int32 servo_pulse
+            uint8 seq
+            uint8 checksum
+            uint8 reserved
+        """
+
+        seq = self.next_pulse_seq()
+
+        servo_num = int(msg.servo_num)
+        servo_pulse = int(msg.servo_pulse)
+
+        # checksum 계산 전 payload
+        payload_without_checksum = struct.pack(
+            "<biB",
+            servo_num,
+            servo_pulse,
+            seq,
+        )
+
+        checksum = self.checksum8(payload_without_checksum)
+
+        # 총 1 + 4 + 1 + 1 + 1 = 8 bytes
+        payload = struct.pack(
+            "<biBBB",
+            servo_num,
+            servo_pulse,
+            seq,
+            checksum,
+            0,
+        )
+
+        self.send_frame(self.pulse_id, payload)
+
+        self.get_logger().debug(
+            f"Pulse -> 0x{self.pulse_id:03X}: "
+            f"servo_num={servo_num}, servo_pulse={servo_pulse}, "
+            f"seq={seq}, checksum=0x{checksum:02X}"
+        )
+
+    def destroy_node(self):
+        if hasattr(self, "bus"):
+            self.bus.shutdown()
+        super().destroy_node()
+
+
+def main():
+    rclpy.init()
+    node = CanBridge()
+
+    try:
+        rclpy.spin(node)
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()

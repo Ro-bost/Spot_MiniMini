@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+
+import copy
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+import rclpy
+from rclpy.node import Node
+
+from mini_ros2.msg import AgentData, ContactData, IMUdata, JointAngles, JoyButtons, MiniCmd
+
+
+def add_repo_to_path():
+    script_path = Path(__file__).resolve()
+    for parent in script_path.parents:
+        if (parent / "spotmicro").exists():
+            sys.path.insert(0, str(parent))
+            return parent
+    fallback = script_path.parents[3]
+    sys.path.insert(0, str(fallback))
+    return fallback
+
+
+REPO_ROOT = add_repo_to_path()
+
+from spot_bullet.src.ars_lib.ars import ARSAgent, Normalizer, Policy  # noqa: E402
+from spotmicro.GaitGenerator.Bezier import BezierGait  # noqa: E402
+from spotmicro.GymEnvs.spot_bezier_env import spotBezierEnv  # noqa: E402
+from spotmicro.Kinematics.SpotKinematics import SpotModel  # noqa: E402
+
+
+class SpotCommander(Node):
+    def __init__(self, agent=True, contacts=False):
+        super().__init__("spot_real")
+        self.agent_enabled = agent
+        self.enable_contact = contacts
+        self.declare_parameters(
+            "",
+            [
+                ("agent_num", 0),
+                ("STEPLENGTH_SCALE", 0.06),
+                ("Z_SCALE_CTRL", 0.12),
+                ("RPY_SCALE", 0.6),
+                ("SV_SCALE", 0.1),
+                ("CHPD_SCALE", 0.0005),
+                ("YAW_SCALE", 1.5),
+                ("CD_SCALE", 0.05),
+                ("SLV_SCALE", 0.05),
+                ("RESIDUALS_SCALE", 0.03),
+                ("Z_SCALE", 0.05),
+                ("alpha", 0.7),
+                ("actions_to_filter", -1),
+                ("BaseStepVelocity", 0.1),
+                ("Tswing", 0.2),
+                ("SwingPeriod_LIMITS", [0.1, 0.3]),
+                ("BaseClearanceHeight", 0.04),
+                ("BasePenetrationDepth", 0.005),
+                ("ClearanceHeight_LIMITS", [0.0, 0.1]),
+                ("PenetrationDepth_LIMITS", [0.0, 0.05]),
+                ("shoulder_length", 0.055),
+                ("elbow_length", 0.1075),
+                ("wrist_length", 0.13),
+                ("hip_x", 0.186),
+                ("hip_y", 0.047),
+                ("foot_x", 0.0),
+                ("foot_y", 0.0),
+                ("height", 0.18),
+                ("com_offset", 0.0),
+                ("dt", 0.001),
+            ],
+        )
+
+        self.agent_num = self.get_parameter("agent_num").value
+        self.mini_cmd = MiniCmd()
+        self.jb = JoyButtons()
+        self.mini_cmd.motion = "Stop"
+        self.mini_cmd.movement = "Stepping"
+        self.base_step_velocity = self.get_parameter("BaseStepVelocity").value
+        self.step_velocity = copy.deepcopy(self.base_step_velocity)
+        self.base_swing_period = self.get_parameter("Tswing").value
+        self.swing_period = copy.deepcopy(self.base_swing_period)
+        self.swing_period_limits = self.get_parameter("SwingPeriod_LIMITS").value
+        self.base_clearance_height = self.get_parameter("BaseClearanceHeight").value
+        self.base_penetration_depth = self.get_parameter("BasePenetrationDepth").value
+        self.clearance_height = copy.deepcopy(self.base_clearance_height)
+        self.penetration_depth = copy.deepcopy(self.base_penetration_depth)
+        self.clearance_height_limits = self.get_parameter("ClearanceHeight_LIMITS").value
+        self.penetration_depth_limits = self.get_parameter("PenetrationDepth_LIMITS").value
+        self.last_time = self.get_clock().now()
+        self.contacts = [0, 0, 0, 0]
+        self.imu = [0.0] * 8
+
+        self.spot = SpotModel(
+            shoulder_length=self.get_parameter("shoulder_length").value,
+            elbow_length=self.get_parameter("elbow_length").value,
+            wrist_length=self.get_parameter("wrist_length").value,
+            hip_x=self.get_parameter("hip_x").value,
+            hip_y=self.get_parameter("hip_y").value,
+            foot_x=self.get_parameter("foot_x").value,
+            foot_y=self.get_parameter("foot_y").value,
+            height=self.get_parameter("height").value,
+            com_offset=self.get_parameter("com_offset").value)
+        self.t_bf0 = self.spot.WorldToFoot
+        self.t_bf = copy.deepcopy(self.t_bf0)
+        self.bzg = BezierGait(
+            dt=self.get_parameter("dt").value,
+            Tswing=self.get_parameter("Tswing").value)
+
+        if self.agent_enabled:
+            self.load_spot(contacts, agent_num=self.agent_num)
+
+        self.create_subscription(MiniCmd, "mini_cmd", self.cmd_cb, 1)
+        self.create_subscription(JoyButtons, "joybuttons", self.jb_cb, 1)
+        self.create_subscription(IMUdata, "spot/imu", self.imu_cb, 1)
+        self.create_subscription(ContactData, "spot/contact", self.cnt_cb, 1)
+        self.ag_pub = self.create_publisher(AgentData, "spot/agent", 1)
+        self.ja_pub = self.create_publisher(JointAngles, "spot/joints", 1)
+        self.timer = self.create_timer(1.0 / 600.0, self.move)
+        self.get_logger().info("READY TO GO!")
+
+    def load_spot(self, contacts, state_dim=12, action_dim=14, agent_num=0):
+        self.policy = Policy(state_dim=state_dim, action_dim=action_dim)
+        self.normalizer = Normalizer(state_dim=state_dim)
+        env = spotBezierEnv(render=False, on_rack=False, height_field=False, draw_foot_path=False)
+        agent = ARSAgent(self.normalizer, self.policy, env)
+        models_path = REPO_ROOT / "spot_bullet" / "models" / ("contact" if contacts else "no_contact")
+        file_name = "spot_ars_"
+        model_file = os.path.join(models_path, file_name + str(agent_num) + "_policy")
+        if os.path.exists(model_file):
+            self.get_logger().info(f"Loading Existing agent: {agent_num}")
+            agent.load(os.path.join(models_path, file_name + str(agent_num)))
+            agent.policy.episode_steps = np.inf
+            self.policy = agent.policy
+        self.action = np.zeros(action_dim)
+        self.old_act = self.action[:self.get_parameter("actions_to_filter").value]
+
+    def imu_cb(self, imu):
+        self.imu = [
+            imu.roll, imu.pitch, np.radians(imu.gyro_x), np.radians(imu.gyro_y),
+            np.radians(imu.gyro_z), imu.acc_x, imu.acc_y, imu.acc_z - 9.81]
+
+    def cnt_cb(self, cnt):
+        self.contacts = [cnt.fl, cnt.fr, cnt.bl, cnt.br]
+
+    def cmd_cb(self, mini_cmd):
+        self.mini_cmd = mini_cmd
+
+    def jb_cb(self, jb):
+        self.jb = jb
+
+    def move(self):
+        steplength_scale = self.get_parameter("STEPLENGTH_SCALE").value
+        z_scale_ctrl = self.get_parameter("Z_SCALE_CTRL").value
+        rpy_scale = self.get_parameter("RPY_SCALE").value
+        sv_scale = self.get_parameter("SV_SCALE").value
+        chpd_scale = self.get_parameter("CHPD_SCALE").value
+        yaw_scale = self.get_parameter("YAW_SCALE").value
+        step_or_view = self.mini_cmd.movement != "Stepping"
+
+        if self.mini_cmd.motion != "Stop":
+            self.step_velocity = copy.deepcopy(self.base_step_velocity)
+            self.swing_period = np.clip(
+                copy.deepcopy(self.base_swing_period) +
+                (-self.mini_cmd.faster + -self.mini_cmd.slower) * sv_scale,
+                self.swing_period_limits[0], self.swing_period_limits[1])
+            if self.mini_cmd.movement == "Stepping":
+                step_length = self.mini_cmd.x_velocity + abs(self.mini_cmd.y_velocity * 0.66)
+                step_length = np.clip(step_length, -1.0, 1.0) * steplength_scale
+                lateral_fraction = self.mini_cmd.y_velocity * np.pi / 2
+                yaw_rate = self.mini_cmd.rate * yaw_scale
+                pos = np.array([0.0, 0.0, 0.0])
+                orn = np.array([0.0, 0.0, 0.0])
+            else:
+                step_length = 0.0
+                lateral_fraction = 0.0
+                yaw_rate = 0.0
+                self.clearance_height = copy.deepcopy(self.base_clearance_height)
+                self.penetration_depth = copy.deepcopy(self.base_penetration_depth)
+                self.step_velocity = copy.deepcopy(self.base_step_velocity)
+                pos = np.array([0.0, 0.0, self.mini_cmd.z * z_scale_ctrl])
+                orn = np.array([
+                    self.mini_cmd.roll * rpy_scale,
+                    self.mini_cmd.pitch * rpy_scale,
+                    self.mini_cmd.yaw * rpy_scale])
+        else:
+            step_length = 0.0
+            lateral_fraction = 0.0
+            yaw_rate = 0.0
+            self.clearance_height = self.base_clearance_height
+            self.penetration_depth = self.base_penetration_depth
+            self.step_velocity = self.base_step_velocity
+            self.swing_period = self.base_swing_period
+            pos = np.array([0.0, 0.0, 0.0])
+            orn = np.array([0.0, 0.0, 0.0])
+
+        self.clearance_height += self.jb.updown * chpd_scale
+        self.penetration_depth += self.jb.leftright * chpd_scale
+
+        if self.jb.left_bump or self.jb.right_bump:
+            self.clearance_height = copy.deepcopy(self.base_clearance_height)
+            self.penetration_depth = copy.deepcopy(self.base_penetration_depth)
+            self.step_velocity = copy.deepcopy(self.base_step_velocity)
+            self.swing_period = copy.deepcopy(self.base_swing_period)
+
+        if self.agent_enabled and self.mini_cmd.motion != "Stop":
+            actions_to_filter = self.get_parameter("actions_to_filter").value
+            alpha = self.get_parameter("alpha").value
+            state = []
+            state.extend(self.imu)
+            state.extend(copy.deepcopy(self.bzg.Phases))
+            if self.enable_contact:
+                state.extend(self.contacts)
+            self.normalizer.observe(state)
+            state[:-4] = self.normalizer.normalize(state)[:-4]
+            self.action = np.tanh(self.policy.evaluate(state, None, None))
+            self.action[:actions_to_filter] = (
+                alpha * self.old_act + (1.0 - alpha) * self.action[:actions_to_filter])
+            self.old_act = self.action[:actions_to_filter]
+            self.clearance_height += self.action[0] * self.get_parameter("CD_SCALE").value
+
+        now = self.get_clock().now()
+        dt = (now - self.last_time).nanoseconds / 1.0e9
+        self.last_time = now
+        self.bzg.Tswing = self.swing_period
+        self.clearance_height = np.clip(
+            self.clearance_height, self.clearance_height_limits[0], self.clearance_height_limits[1])
+        self.penetration_depth = np.clip(
+            self.penetration_depth, self.penetration_depth_limits[0], self.penetration_depth_limits[1])
+        self.t_bf = self.bzg.GenerateTrajectory(
+            step_length, lateral_fraction, yaw_rate, self.step_velocity,
+            self.t_bf0, self.t_bf, self.clearance_height,
+            self.penetration_depth, self.contacts, dt)
+        t_bf_copy = copy.deepcopy(self.t_bf)
+
+        if self.agent_enabled and self.mini_cmd.motion != "Stop":
+            self.action[2:] *= self.get_parameter("RESIDUALS_SCALE").value
+            t_bf_copy["FL"][:3, 3] += self.action[2:5]
+            t_bf_copy["FR"][:3, 3] += self.action[5:8]
+            t_bf_copy["BL"][:3, 3] += self.action[8:11]
+            t_bf_copy["BR"][:3, 3] += self.action[11:14]
+            pos[2] += abs(self.action[1]) * self.get_parameter("Z_SCALE").value
+
+        joint_angles = self.spot.IK(orn, pos, t_bf_copy)
+        ja_msg = JointAngles()
+        ja_msg.fls = float(np.degrees(joint_angles[0][0]))
+        ja_msg.fle = float(np.degrees(joint_angles[0][1]))
+        ja_msg.flw = float(np.degrees(joint_angles[0][2]))
+        ja_msg.frs = float(np.degrees(joint_angles[1][0]))
+        ja_msg.fre = float(np.degrees(joint_angles[1][1]))
+        ja_msg.frw = float(np.degrees(joint_angles[1][2]))
+        ja_msg.bls = float(np.degrees(joint_angles[2][0]))
+        ja_msg.ble = float(np.degrees(joint_angles[2][1]))
+        ja_msg.blw = float(np.degrees(joint_angles[2][2]))
+        ja_msg.brs = float(np.degrees(joint_angles[3][0]))
+        ja_msg.bre = float(np.degrees(joint_angles[3][1]))
+        ja_msg.brw = float(np.degrees(joint_angles[3][2]))
+        ja_msg.step_or_view = step_or_view
+        self.ja_pub.publish(ja_msg)
+
+
+def main():
+    rclpy.init()
+    node = SpotCommander()
+    try:
+        rclpy.spin(node)
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == "__main__":
+    main()
